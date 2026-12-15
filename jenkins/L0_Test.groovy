@@ -286,6 +286,115 @@ PYTEST_TIMEOUT_EVIDENCE_LIMIT = 128
 // to avoid nesting with the inner SLURM retry.
 K8S_INFRA_RETRY_MAX = 1
 
+// Canary fault for the validation of TRTLLMINF-351. Do not merge this block.
+// A fault keeps the Jenkins agent of a canary stage from registration. Thus a
+// validation build shows the result of a failed agent start.
+//
+// AGENT_FAULT_CANARY_SETS gives the faults for each validation build. The key of
+// a set is the stage name. The value gives the fault mode for each attempt number.
+// An attempt without an entry has no fault. These are the fault modes:
+//   "fail <K>"     The Java program of the agent exits with status 255 for the
+//                  first K starts. Then the real program starts.
+//   "fail-always"  The Java program of the agent exits with status 255 on each start.
+//   "hang"         The first start waits for AGENT_FAULT_CANARY_HANG_SECONDS. Then
+//                  each start exits with status 255.
+//   "exit0"        The agent container exits with status 0. The entry script of
+//                  the agent image does not run.
+AGENT_FAULT_CANARY_SETS = [
+    "Probe": [
+        "CPU-Generic-arm-1": [1: "fail 1"],
+        "CPU-Generic-x86-1": [1: "fail 1"],
+    ],
+    "A": [
+        "CPU-Generic-arm-1": [1: "fail 2"],
+        "CPU-Generic-arm-2": [1: "fail-always"],
+        "CPU-Generic-arm-3": [1: "fail-always", 2: "fail-always"],
+        "CPU-Generic-x86-1": [1: "fail 2"],
+        "CPU-Generic-x86-2": [1: "fail-always"],
+        "CPU-Generic-x86-3": [1: "fail-always", 2: "fail-always"],
+    ],
+    "C": [
+        "CPU-Generic-arm-1": [1: "hang"],
+        "CPU-Generic-x86-1": [1: "hang"],
+    ],
+    "P": [
+        "GH200-PackageSanityCheck-PY312-UB2404": [1: "fail-always", 2: "fail-always"],
+    ],
+]
+// The set for the next validation build. An empty string sets all faults to off.
+AGENT_FAULT_CANARY_ACTIVE_SET = "Probe"
+// A stage in this list uses a CPU pod for its test container when it has a fault.
+AGENT_FAULT_CANARY_CPU_POD_STAGES = ["GH200-PackageSanityCheck-PY312-UB2404"]
+// When true, a fault applies only in an infrastructure dry-run build.
+AGENT_FAULT_CANARY_DRY_RUN_ONLY = true
+// The wait of the "hang" mode. Keep it less than the time that Jenkins waits for an agent.
+AGENT_FAULT_CANARY_HANG_SECONDS = 480
+// The shell text that the agent container of a canary pod runs. The pod spec passes
+// the agent secret and the agent name as arguments. The text puts a stub in front
+// of the Java program of the agent, and then starts the entry script of the image.
+AGENT_FAULT_CANARY_SCRIPT = '''
+set -u
+CANARY_MODE="@MODE@"
+echo "CANARY-FAULT: the agent container starts with the fault mode '$CANARY_MODE'."
+if [ "$CANARY_MODE" = "exit0" ]; then
+    echo "CANARY-FAULT: simulated failure of the agent start. The container exits with status 0."
+    exit 0
+fi
+CANARY_ENTRY=/usr/local/bin/jenkins-agent
+if [ ! -x "$CANARY_ENTRY" ]; then
+    echo "CANARY-FAULT: $CANARY_ENTRY is not available. The container exits with status 97."
+    exit 97
+fi
+CANARY_REAL_JAVA="${JENKINS_JAVA_BIN:-}"
+if [ -z "$CANARY_REAL_JAVA" ]; then
+    if [ -n "${JAVA_HOME:-}" ]; then
+        CANARY_REAL_JAVA="$JAVA_HOME/bin/java"
+    else
+        CANARY_REAL_JAVA=java
+    fi
+fi
+CANARY_DIR=/tmp/agent-fault-canary
+mkdir -p "$CANARY_DIR" || exit 97
+CANARY_STUB="$CANARY_DIR/java"
+cat > "$CANARY_STUB" <<'CANARY_STUB_END'
+#!/bin/sh
+n=0
+if [ -f "$CANARY_COUNT_FILE" ]; then
+    n=`cat "$CANARY_COUNT_FILE"`
+fi
+n=`expr "$n" + 1`
+echo "$n" > "$CANARY_COUNT_FILE"
+fail() {
+    echo "CANARY-FAULT: start $n of the agent Java program. Simulated failure to connect to the controller. Exit status 255."
+    exit 255
+}
+case "$CANARY_MODE" in
+    fail-always)
+        fail ;;
+    hang)
+        if [ "$n" -eq 1 ]; then
+            echo "CANARY-FAULT: start $n of the agent Java program. Simulated wait of $CANARY_HANG_SECONDS seconds."
+            sleep "$CANARY_HANG_SECONDS"
+        fi
+        fail ;;
+    "fail "*)
+        k=${CANARY_MODE#fail }
+        if [ "$n" -le "$k" ]; then
+            fail
+        fi ;;
+esac
+echo "CANARY-FAULT: start $n of the agent Java program. The real program starts."
+exec "$CANARY_REAL_JAVA" "$@"
+CANARY_STUB_END
+chmod +x "$CANARY_STUB" || exit 97
+export CANARY_MODE
+export CANARY_REAL_JAVA
+export CANARY_COUNT_FILE="$CANARY_DIR/count"
+export CANARY_HANG_SECONDS="@HANG_SECONDS@"
+export JENKINS_JAVA_BIN="$CANARY_STUB"
+exec "$CANARY_ENTRY" "$@"
+'''
+
 // Infra-scoped fail-fast master switch. When true, a branch whose post-retry
 // failure classifies as a positive infra abort (via
 // FailureClassifier.isDeferrableInfra) is recorded and swallowed -- its sibling
@@ -7120,6 +7229,80 @@ def runInKubernetes(pipeline, podSpec, containerName)
     }
 }
 
+// Canary fault for the validation of TRTLLMINF-351. Do not merge these functions.
+
+// Returns the fault mode for one attempt of one stage. Returns null if the attempt
+// has no fault.
+def agentFaultCanaryMode(String stageName, int attempt)
+{
+    if (!AGENT_FAULT_CANARY_ACTIVE_SET) {
+        return null
+    }
+    if (AGENT_FAULT_CANARY_DRY_RUN_ONLY && !isInfraDryRun()) {
+        return null
+    }
+    def stageFaults = AGENT_FAULT_CANARY_SETS[AGENT_FAULT_CANARY_ACTIVE_SET]?.get(stageName)
+    return stageFaults?.get(attempt)
+}
+
+// Returns true if the stage has a fault and uses a CPU pod for its test container.
+def agentFaultCanaryUsesCpuPod(String stageName)
+{
+    return (stageName in AGENT_FAULT_CANARY_CPU_POD_STAGES) && agentFaultCanaryMode(stageName, 1) != null
+}
+
+// Returns the pod YAML with the fault in the agent container. Returns null if the
+// YAML does not contain the args line of the agent container.
+@NonCPS
+def agentFaultCanaryYaml(String yaml, String mode, int hangSeconds, String scriptTemplate)
+{
+    String argsText = "args: ['\$(JENKINS_SECRET)', '\$(JENKINS_NAME)']"
+    String script = scriptTemplate.replace("@MODE@", mode).replace("@HANG_SECONDS@", Integer.toString(hangSeconds)).trim()
+    def lines = []
+    boolean changed = false
+    for (String line : yaml.split("\n", -1)) {
+        if (changed || line.trim() != argsText) {
+            lines.add(line)
+            continue
+        }
+        // The new lines use the indent of the args line. The script is one YAML block scalar.
+        String indent = line.substring(0, line.indexOf("args:"))
+        lines.add(indent + 'command: ["/bin/sh", "-c"]')
+        lines.add(indent + "args:")
+        lines.add(indent + "- |")
+        for (String scriptLine : script.split("\n", -1)) {
+            lines.add(scriptLine.isEmpty() ? "" : indent + "  " + scriptLine)
+        }
+        lines.add(indent + "- jenkins-agent")
+        lines.add(indent + "- \$(JENKINS_SECRET)")
+        lines.add(indent + "- \$(JENKINS_NAME)")
+        changed = true
+    }
+    return changed ? lines.join("\n") : null
+}
+
+// Returns the pod spec for one attempt of one stage. An attempt with a fault gets a
+// copy of the pod spec with the fault in its agent container.
+def applyAgentFaultCanary(Map podSpec, String stageName, int attempt)
+{
+    def mode = agentFaultCanaryMode(stageName, attempt)
+    if (mode == null) {
+        return podSpec
+    }
+    if (!(mode ==~ /fail \d+|fail-always|hang|exit0/)) {
+        error "[AGENT-FAULT-CANARY] ${stageName}: the fault mode '${mode}' is not valid."
+    }
+    def faultYaml = agentFaultCanaryYaml(
+        podSpec.yaml.toString(), mode.toString(), AGENT_FAULT_CANARY_HANG_SECONDS as int, AGENT_FAULT_CANARY_SCRIPT.toString())
+    if (faultYaml == null) {
+        error "[AGENT-FAULT-CANARY] ${stageName}: the pod spec has no args line for the agent container."
+    }
+    echo "[AGENT-FAULT-CANARY] ${stageName}: attempt ${attempt} uses the fault mode '${mode}'."
+    def faultPodSpec = [:] + podSpec
+    faultPodSpec.yaml = faultYaml
+    return faultPodSpec
+}
+
 // Retry-aware K8s pod launcher. Mirrors the SLURM retry loop's classification
 // (classify(ex, InfraFailure.K8S)), budget (K8S_INFRA_RETRY_MAX), and backoff,
 // but operates at the pod-launch level so transient pod failures
@@ -7294,6 +7477,8 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
             def effectiveMaxThisAttempt = (lastSeverity == InfraFailure.PERSISTENT) ? Math.min(1, k8sInfraRetryMax) : k8sInfraRetryMax
             boolean isFinalAttempt = (attempt > effectiveMaxThisAttempt)
             def attemptPodSpec = trtllm_utils.withKubernetesHostNodeExclusion(podSpec, avoidedKubernetesHostNodes)
+            // Canary fault for the validation of TRTLLMINF-351. Do not merge this line.
+            attemptPodSpec = applyAgentFaultCanary(attemptPodSpec, stageName, attempt)
             launchKubernetesStagePod(pipeline, attemptPodSpec, containerName, stageName,
                 [placementContext: attemptPlacementContext, postTag: attemptTag,
                  isFinalAttempt: isFinalAttempt, retryContext: retryContext],
@@ -8032,7 +8217,9 @@ def launchTestJobs(pipeline, testFilter, globalVars)
 
             if (checkPipStage) {
                 stage("[${toStageName(values[1], key)}] Run LLMAPI Test") {
-                    def pipInstallSanitySpec = createKubernetesPodConfig(values[5], gpu_type, k8s_arch)
+                    // Canary fault for the validation of TRTLLMINF-351. Do not merge these lines.
+                    def sanityPodType = agentFaultCanaryUsesCpuPod(toStageName(values[1], key)) ? "cpu" : gpu_type
+                    def pipInstallSanitySpec = createKubernetesPodConfig(values[5], sanityPodType, k8s_arch)
                     runKubernetesPodWithInfraRetry(pipeline, pipInstallSanitySpec, "trt-llm", toStageName(values[1], key), { attemptTag, isFinalAttempt, retryContext = null ->
                         echo "###### Prerequisites Start ######"
                         echoNodeAndGpuInfo(pipeline, toStageName(values[1], key))
